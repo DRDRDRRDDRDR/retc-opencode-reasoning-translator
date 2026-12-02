@@ -1,14 +1,25 @@
 import fs from "node:fs"
+import https from "node:https"
 import os from "node:os"
 import path from "node:path"
 import { Plugin } from "@opencode/plugin"
 import { Retc } from "./rpc.ts"
 
-const DEFAULT_MODEL = "zhipuai/glm-5.3-flash"
+const FREE = "free/bing"
+const FREE_LABEL = "免费机翻 · Bing（零 token，质量一般）"
+const LEGACY_DEFAULT = "opencode/deepseek-v4.1-flash-free"
+// 默认走聚合路由的 LLM 翻译：机翻（Bing）在长句、代码术语和中文语序上明显更差。
+// 需要零 token 时仍可在面板里手动切回 free/bing。
+const DEFAULT_MODEL = "hub-aggregate/aggregate-deepseek-v4-1-flash"
 const ZHIPU_FALLBACKS = ["glm-5.3-flashx", "glm-5.3-flash"]
 const RETIRED_MODELS = ["zhipuai/glm-4.6v", "zhipuai/glm-4.5-air"]
+// 设置结构版本：升到 2 时会把旧的 Bing/免费模型默认值迁移到 LLM 翻译。
+const SETTINGS_VERSION = 2
 const AUTH = path.join(os.homedir(), ".local", "share", "opencode", "auth.json")
 const ZHIPU = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+const BING = "https://cn.bing.com"
+const BING_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 const RETRY_MS = 800
 const SYSTEM = [
   "You translate an AI coding assistant's private reasoning into Simplified Chinese.",
@@ -84,6 +95,14 @@ class ZhipuError extends Error {
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+const DEBUG = process.env.RETC_DEBUG ? path.join(os.tmpdir(), "retc-debug.log") : ""
+function debug(line: string) {
+  if (!DEBUG) return
+  try {
+    fs.appendFileSync(DEBUG, `${new Date().toISOString()} ${line}\n`)
+  } catch {}
+}
 
 async function zhipuFailure(res: Response) {
   let code = ""
@@ -179,6 +198,189 @@ export function zhipuChain(model: string) {
   return [model, ...ZHIPU_FALLBACKS.filter((id) => id !== model)]
 }
 
+/* -------------------------------------------------------------------------------------------------
+ * 零 token 机翻：Bing 网页翻译
+ * 不需要 API key，也不消耗任何模型额度。网页端接口需要先取一次性 token，
+ * 失效后自动刷新；相同文本做内存缓存，避免流式输出时重复请求。
+ * ----------------------------------------------------------------------------------------------- */
+
+type BingTicket = { ig: string; key: string; token: string; at: number; cookie: string; host: string }
+
+let bingTicket: BingTicket | undefined
+let bingPending: Promise<BingTicket> | undefined
+
+type DirectResult = { status: number; body: string; cookies: string[]; host: string }
+
+/**
+ * 直连请求（不走系统代理），并手动跟随重定向。
+ *
+ * OpenCode 服务进程带着 `NODE_USE_ENV_PROXY=1` + `HTTPS_PROXY` 运行，Node 的全局 fetch
+ * 因此会走 EnvHttpProxyAgent。Bing 的 ttranslatev3 经该代理会返回 **200 但响应体为空**，
+ * JSON.parse 抛错后整条机翻链路直接失败（表现为译文面板一直报错、历史不落库）。
+ * 这里改用 node:https 建立裸连接绕开代理：既恢复翻译，也避免把思考原文送去代理。
+ *
+ * 直连时 cn.bing.com 会 301 到 www.bing.com，而 fetch 会自动跟随，裸 https 不会，
+ * 所以这里要自己跟一次。
+ */
+async function direct(host: string, pathname: string, init: {
+  method?: string
+  headers?: Record<string, string>
+  body?: string
+  timeout?: number
+} = {}, depth = 0): Promise<DirectResult> {
+  const res = await new Promise<DirectResult & { location?: string }>((resolve, reject) => {
+    const req = https.request(
+      {
+        host,
+        path: pathname,
+        method: init.method ?? "GET",
+        headers: init.headers ?? {},
+        // 不设置 agent，使用 Node 默认直连；NODE_USE_ENV_PROXY 只影响 fetch/undici。
+        timeout: init.timeout ?? 20_000,
+      },
+      (response) => {
+        const chunks: Buffer[] = []
+        response.on("data", (chunk) => chunks.push(chunk as Buffer))
+        response.on("end", () => {
+          const raw = response.headers["set-cookie"]
+          resolve({
+            status: response.statusCode ?? 0,
+            location: response.headers.location,
+            body: Buffer.concat(chunks).toString("utf8"),
+            cookies: Array.isArray(raw) ? raw : [],
+            host,
+          })
+        })
+      },
+    )
+    req.on("timeout", () => req.destroy(new Error("Bing 请求超时")))
+    req.on("error", reject)
+    if (init.body !== undefined) req.write(init.body)
+    req.end()
+  })
+
+  if ([301, 302, 307, 308].includes(res.status) && res.location && depth < 4) {
+    const next = new URL(res.location)
+    return direct(next.hostname, next.pathname + next.search, init, depth + 1)
+  }
+  return { status: res.status, body: res.body, cookies: res.cookies, host: res.host }
+}
+
+function cookieHeader(cookies: string[]) {
+  return cookies.map((item) => item.split(";")[0]).join("; ")
+}
+
+async function bingAuth(force = false): Promise<BingTicket> {
+  if (!force && bingTicket && Date.now() - bingTicket.at < 8 * 60_000) return bingTicket
+  if (!bingPending) {
+    bingPending = (async () => {
+      const res = await direct("cn.bing.com", "/translator", {
+        headers: {
+          "user-agent": BING_UA,
+          "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
+        },
+      })
+      if (res.status !== 200) throw new Error(`Bing 页面 HTTP ${res.status}`)
+      const ig = res.body.match(/IG:"([^"]+)"/)?.[1]
+      const params = res.body.match(/params_AbusePreventionHelper\s*=\s*\[([^\]]+)\]/)?.[1] ?? ""
+      const match = params.match(/^(\d+),"([^"]+)",(\d+)$/)
+      if (!ig || !match) throw new Error("Bing 页面缺少翻译 token")
+      bingTicket = { ig, key: match[1], token: match[2], at: Date.now(), cookie: cookieHeader(res.cookies), host: res.host }
+      return bingTicket
+    })().finally(() => {
+      bingPending = undefined
+    })
+  }
+  return bingPending
+}
+
+function bingSplit(text: string, max = 1400) {
+  const source = text.replace(/\r\n?/g, "\n")
+  if (source.length <= max) return [source]
+  const parts: string[] = []
+  let rest = source
+  while (rest.length > max) {
+    let cut = rest.lastIndexOf("\n\n", max)
+    if (cut < max * 0.45) cut = rest.lastIndexOf("\n", max)
+    if (cut < max * 0.45) cut = rest.lastIndexOf("。", max)
+    if (cut < max * 0.45) cut = rest.lastIndexOf(". ", max)
+    if (cut < max * 0.45) cut = max
+    parts.push(rest.slice(0, cut + 1))
+    rest = rest.slice(cut + 1)
+  }
+  if (rest) parts.push(rest)
+  return parts
+}
+
+async function bingOnce(text: string, attempt = 0): Promise<string> {
+  const ticket = await bingAuth(attempt > 0)
+  const body = new URLSearchParams({
+    fromLang: "auto-detect",
+    to: "zh-Hans",
+    text,
+    token: ticket.token,
+    key: ticket.key,
+  }).toString()
+  const res = await direct(ticket.host, `/ttranslatev3?isVertical=1&&IG=${ticket.ig}&IID=translator.5028.1`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      "content-length": String(Buffer.byteLength(body)),
+      "user-agent": BING_UA,
+      referer: `https://${ticket.host}/translator`,
+      origin: `https://${ticket.host}`,
+      ...(ticket.cookie ? { cookie: ticket.cookie } : {}),
+    },
+    body,
+  })
+  const raw = res.body
+  let json: any
+  try {
+    // 代理会把响应压成空字符串，这里明确区分「空响应」与「格式错误」，方便排错。
+    if (!raw.trim()) throw new Error("empty body")
+    json = JSON.parse(raw)
+  } catch {
+    // token 过期时 Bing 会返回 400/205 或空体，刷新一次再试。
+    if (attempt === 0) {
+      bingTicket = undefined
+      return bingOnce(text, 1)
+    }
+    throw new Error(`Bing 翻译失败：${raw.slice(0, 160) || `HTTP ${res.status} 空响应`}`)
+  }
+  const detail = Array.isArray(json) ? json[0] : json
+  const zh = detail?.translations?.[0]?.text
+  if (typeof zh === "string" && zh.trim()) return zh
+
+  // token 过期时 Bing 会返回 400/205，刷新一次再试。
+  if (attempt === 0) {
+    bingTicket = undefined
+    return bingOnce(text, 1)
+  }
+  throw new Error(`Bing 翻译失败：${raw.slice(0, 160)}`)
+}
+
+const bingCache = new Map<string, string>()
+
+export async function bingTranslate(text: string): Promise<string> {
+  const source = text.trim()
+  if (!source) return ""
+  const cached = bingCache.get(source)
+  if (cached) return cached
+  const chunks = bingSplit(source)
+  const out: string[] = []
+  for (const chunk of chunks) {
+    const zh = await bingOnce(chunk)
+    out.push(zh)
+  }
+  const result = out.join("\n").trim()
+  if (bingCache.size > 300) {
+    const first = bingCache.keys().next().value
+    if (first !== undefined) bingCache.delete(first)
+  }
+  bingCache.set(source, result)
+  return result
+}
+
 export default Plugin.define({
   id: "retc",
   async setup(ctx) {
@@ -187,6 +389,15 @@ export default Plugin.define({
       const saved: any = await ctx.storage.get("settings")
       if (saved && typeof saved.model === "string" && saved.model.includes("/") && !RETIRED_MODELS.includes(saved.model)) {
         settings = { model: saved.model }
+      }
+      // 一次性迁移：旧默认（opencode 免费模型 / Bing 机翻）改成聚合 LLM 翻译。
+      // 带版本号，避免用户之后手动选回 Bing 又被重启覆盖。
+      const version = typeof saved?.v === "number" ? saved.v : 1
+      if (version < SETTINGS_VERSION) {
+        if (settings.model === LEGACY_DEFAULT || settings.model === FREE) {
+          settings = { model: DEFAULT_MODEL }
+        }
+        await ctx.storage.set("settings", { ...settings, v: SETTINGS_VERSION })
       }
     } catch {}
 
@@ -231,12 +442,13 @@ export default Plugin.define({
       models: async () => {
         const result: any = await ctx.model.list()
         const list: any[] = Array.isArray(result) ? result : result?.data ?? []
+        const models = list.map((model) => ({
+          providerID: model.providerID,
+          id: model.id,
+          name: model.name ?? model.id,
+        }))
         return {
-          models: list.map((model) => ({
-            providerID: model.providerID,
-            id: model.id,
-            name: model.name ?? model.id,
-          })),
+          models: [{ providerID: "free", id: "bing", name: FREE_LABEL }, ...models],
         }
       },
       getSettings: async () => ({ model: settings.model }),
@@ -279,6 +491,13 @@ export default Plugin.define({
 
     const ask = async (text: string, onDelta: (text: string) => void) => {
       const target = ref()
+      if (target.providerID === "free") {
+        debug(`ask free/bing start ${text.length} chars`)
+        const zh = await bingTranslate(text)
+        debug(`ask free/bing done ${zh.slice(0, 60)}`)
+        onDelta(zh)
+        return zh
+      }
       if (target.providerID === "zhipuai") {
         const chain = zhipuChain(target.id)
         let last: unknown = new ZhipuError(`zhipuai 没有可用的翻译模型（${target.id}）`)
@@ -294,8 +513,11 @@ export default Plugin.define({
       }
       const result = await ctx.experimental.generate.text({ model: target, prompt: prompt(text) })
       const out = clean(result.text)
-      onDelta(out)
-      return out
+      if (out.trim()) {
+        onDelta(out)
+        return out
+      }
+      throw new Error(`翻译模型 ${target.providerID}/${target.id} 返回空结果`)
     }
 
     const schedule = (state: State) => {
@@ -340,7 +562,8 @@ export default Plugin.define({
         state.busy = false
         emit(state, state.complete && state.done >= state.text.length ? "done" : "live")
         if (state.done < state.text.length || !state.complete) void pump(state)
-      } catch {
+      } catch (error) {
+        debug(`pump error ${String(error)}`)
         state.preview = ""
         state.busy = false
         emit(state, "error")
@@ -356,8 +579,11 @@ export default Plugin.define({
         })) {
           const data: any = (event as any).data
           if (!data || typeof data.sessionID !== "string") continue
+          debug(`event ${event.type} ${data.sessionID} ${data.assistantMessageID}:${data.ordinal}`)
           const sid: string = data.sessionID
-          const partID = `${data.assistantMessageID ?? ""}:${data.ordinal ?? 0}`
+          // 与桌面端 DOM 的 data-timeline-part-id 保持一致：
+          // `${assistantMessageID}:reasoning:${ordinal}`
+          const partID = `${data.assistantMessageID ?? ""}:reasoning:${data.ordinal ?? 0}`
           let state = states.get(sid)
           if (!state || state.partID !== partID) {
             if (state && state.zh.trim()) {

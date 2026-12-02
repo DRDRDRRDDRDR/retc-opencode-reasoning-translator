@@ -201,7 +201,7 @@ export function PanelView(props: { readonly session: MountedSession }) {
   }
 
   const groups = () => {
-    const order = ["zhipuai", "opencode-go", "opencode", "deepseek", "ollama"]
+    const order = ["free", "zhipuai", "opencode-go", "opencode", "deepseek", "ollama"]
     const map = new Map<string, ModelOption[]>()
     for (const item of options()) {
       const list = map.get(item.provider) ?? []

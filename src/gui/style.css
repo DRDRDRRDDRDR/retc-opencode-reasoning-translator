@@ -306,3 +306,72 @@
   background: color-mix(in srgb, var(--retc-bg, #9a9a9a) 88%, var(--retc-fg, #141414));
   border-radius: 3px;
 }
+
+/* ---- 时间线里的原地译文（不写会话，只替换渲染） ---- */
+
+[data-retc-inline] {
+  display: block;
+  margin-top: 2px;
+}
+
+[data-retc-inline] .retc-inline-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 13px;
+  font-style: normal;
+  line-height: var(--line-height-base, 1.6);
+  color: var(--v2-text-text-muted, inherit);
+}
+
+[data-retc-inline][data-status="live"] .retc-inline-text::after {
+  content: "▍";
+  margin-left: 2px;
+  opacity: 0.35;
+  animation: retc-pulse 1s ease-in-out infinite;
+}
+
+[data-retc-inline] .retc-inline-text code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 12px;
+  padding: 0 3px;
+  border-radius: 3px;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+
+[data-retc-inline] .retc-inline-text pre.retc-inline-code {
+  margin: 6px 0;
+  padding: 7px 9px;
+  overflow: auto;
+  border-radius: 4px;
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+[data-retc-inline] .retc-inline-text pre.retc-inline-code code {
+  padding: 0;
+  background: transparent;
+  font-size: 12px;
+}
+
+[data-retc-inline] .retc-inline-text strong {
+  color: inherit;
+  font-weight: 600;
+}
+
+[data-retc-inline] .retc-inline-toggle {
+  display: block;
+  margin: 6px 0 2px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: 11.5px;
+  line-height: 1.4;
+  opacity: 0.55;
+  cursor: pointer;
+}
+
+[data-retc-inline] .retc-inline-toggle:hover {
+  opacity: 0.95;
+  text-decoration: underline;
+}

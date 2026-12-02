@@ -1,11 +1,20 @@
 import { Command, MenuItem, Panel, Style, type PanelTab, type Plugin } from "@opencode/plugin/gui"
 import { PanelView } from "./panel.tsx"
+import { createInline } from "./inline.ts"
 import css from "./style.css?inline"
 
 export const setup: Plugin.Setup = (ctx) => {
   const key = `${ctx.id}:main`
 
   ctx.add(Style, css)
+
+  // 原地替换：把时间线里的英文思考直接换成中文译文，并保留“查看原文”切换。
+  let disposeInline: (() => void) | undefined
+  try {
+    disposeInline = createInline(ctx)
+  } catch (error) {
+    console.error("[retc] inline translate unavailable", error)
+  }
 
   const tab: PanelTab = {
     id: "main",
@@ -66,4 +75,6 @@ export const setup: Plugin.Setup = (ctx) => {
       }
     },
   )
+
+  return () => disposeInline?.()
 }
